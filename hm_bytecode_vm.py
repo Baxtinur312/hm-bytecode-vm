@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
 """
 Hindley-Milner Statically-Typed Functional Language Compiler,
-Type Inferencer (Algorithm W), Bytecode Optimizer, and Stack VM
+Type Inferencer (Algorithm W), Bytecode Optimizer, Disassembler, and Stack VM
 with Tracing Mark-and-Sweep Garbage Collector.
 
-Zero external dependencies — pure Python 3.12+.
+Zero external dependencies, pure Python 3.12+.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import argparse
+from dataclasses import dataclass
 from enum import Enum, auto
+import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-
-# =============================================================================
-# 1. Source Spans & Diagnostics
-# =============================================================================
 
 @dataclass(frozen=True)
 class Span:
@@ -51,13 +49,30 @@ class CompileError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class StackFrameInfo:
+    func_name: str
+    line: int
+    ip: int
+    opcode: str
+
+
 class VMRuntimeError(Exception):
-    pass
+    def __init__(self, msg: str, traceback: Optional[Sequence[StackFrameInfo]] = None):
+        self.error_message = msg
+        self.traceback: List[StackFrameInfo] = list(traceback) if traceback else []
+        super().__init__(self.format_error())
 
+    def format_error(self) -> str:
+        if not self.traceback:
+            return f"RuntimeError: {self.error_message}"
+        lines = ["Traceback (most recent call last):"]
+        for frame in self.traceback:
+            loc = f"line {frame.line}" if frame.line > 0 else "line ?"
+            lines.append(f"  at {frame.func_name} ({loc}, ip={frame.ip:04d}, op={frame.opcode})")
+        lines.append(f"RuntimeError: {self.error_message}")
+        return "\n".join(lines)
 
-# =============================================================================
-# 2. Lexer
-# =============================================================================
 
 class TokKind(Enum):
     INT = auto()
@@ -66,7 +81,6 @@ class TokKind(Enum):
     STRING = auto()
     IDENT = auto()
 
-    # Keywords
     LET = auto()
     REC = auto()
     IN = auto()
@@ -76,40 +90,38 @@ class TokKind(Enum):
     ELSE = auto()
     NOT = auto()
 
-    # Delimiters & Punctuation
     LPAREN = auto()
     RPAREN = auto()
     LBRACKET = auto()
     RBRACKET = auto()
     COMMA = auto()
-    ARROW = auto()      # ->
-    EQ_ASSIGN = auto()  # =
+    ARROW = auto()
+    EQ_ASSIGN = auto()
 
-    # Operators
-    PLUS = auto()       # +
-    MINUS = auto()      # -
-    STAR = auto()       # *
-    SLASH = auto()      # /
-    PERCENT = auto()    # %
-    FPLUS = auto()      # +.
-    FMINUS = auto()     # -.
-    FSTAR = auto()      # *.
-    FSLASH = auto()     # /.
-    CONCAT = auto()     # ++
-    CONS = auto()       # ::
-    APPEND = auto()     # @
-    EQ = auto()         # ==
-    NEQ = auto()        # !=
-    LT = auto()         # <
-    LE = auto()         # <=
-    GT = auto()         # >
-    GE = auto()         # >=
-    FLT = auto()        # <.
-    FLE = auto()        # <=.
-    FGT = auto()        # >.
-    FGE = auto()        # >=.
-    AND = auto()        # &&
-    OR = auto()         # ||
+    PLUS = auto()
+    MINUS = auto()
+    STAR = auto()
+    SLASH = auto()
+    PERCENT = auto()
+    FPLUS = auto()
+    FMINUS = auto()
+    FSTAR = auto()
+    FSLASH = auto()
+    CONCAT = auto()
+    CONS = auto()
+    APPEND = auto()
+    EQ = auto()
+    NEQ = auto()
+    LT = auto()
+    LE = auto()
+    GT = auto()
+    GE = auto()
+    FLT = auto()
+    FLE = auto()
+    FGT = auto()
+    FGE = auto()
+    AND = auto()
+    OR = auto()
 
     EOF = auto()
 
@@ -179,7 +191,6 @@ class Lexer:
 
             ch = self._peek()
 
-            # Numbers (int / float)
             if ch.isdigit():
                 start = self.pos
                 while self._peek().isdigit():
@@ -197,7 +208,6 @@ class Lexer:
                     tokens.append(Token(TokKind.INT, int(text), span))
                 continue
 
-            # Identifiers & keywords
             if ch.isalpha() or ch == "_":
                 start = self.pos
                 while (c := self._peek()) and (c.isalnum() or c in "_'"):
@@ -208,7 +218,6 @@ class Lexer:
                 tokens.append(Token(kind, val, span))
                 continue
 
-            # Strings
             if ch == '"':
                 self._advance()
                 chars: List[str] = []
@@ -224,11 +233,10 @@ class Lexer:
                         chars.append(c)
                 if self.pos >= self.n:
                     raise LexError("Unterminated string literal", span)
-                self._advance()  # closing quote
+                self._advance()
                 tokens.append(Token(TokKind.STRING, "".join(chars), span))
                 continue
 
-            # Multi-character operators (longest match first)
             three = self.src[self.pos:self.pos + 3]
             if three == "<=.":
                 for _ in range(3):
@@ -265,7 +273,6 @@ class Lexer:
                 tokens.append(Token(two_map[two], two, span))
                 continue
 
-            # Single-character tokens
             one_map = {
                 "(": TokKind.LPAREN,
                 ")": TokKind.RPAREN,
@@ -289,10 +296,6 @@ class Lexer:
 
             raise LexError(f"Unexpected character {ch!r}", span)
 
-
-# =============================================================================
-# 3. Abstract Syntax Tree (AST)
-# =============================================================================
 
 class Expr:
     span: Span
@@ -393,11 +396,7 @@ class LetRecExpr(Expr):
     span: Span
 
 
-# =============================================================================
-# 4. Pratt + Recursive-Descent Parser
-# =============================================================================
-
-# Precedence table: (left_binding_power, right_binding_power, operator_str)
+# (left_binding_power, right_binding_power, operator)
 INFIX_BP: Dict[TokKind, Tuple[int, int, str]] = {
     TokKind.OR:      (10, 11, "||"),
     TokKind.AND:     (20, 21, "&&"),
@@ -411,8 +410,8 @@ INFIX_BP: Dict[TokKind, Tuple[int, int, str]] = {
     TokKind.FLE:     (30, 31, "<=."),
     TokKind.FGT:     (30, 31, ">."),
     TokKind.FGE:     (30, 31, ">=."),
-    TokKind.CONS:    (41, 40, "::"),   # right-associative
-    TokKind.APPEND:  (41, 40, "@"),    # right-associative
+    TokKind.CONS:    (41, 40, "::"),
+    TokKind.APPEND:  (41, 40, "@"),
     TokKind.PLUS:    (50, 51, "+"),
     TokKind.MINUS:   (50, 51, "-"),
     TokKind.FPLUS:   (50, 51, "+."),
@@ -473,7 +472,6 @@ class Parser:
 
         while True:
             tok = self._peek()
-            # Function application via ML-style juxtaposition: f x
             if tok.kind in ATOM_STARTERS and APP_LBP >= min_bp:
                 arg = self._parse_atom()
                 lhs = AppExpr(lhs, arg, lhs.span)
@@ -612,10 +610,6 @@ class Parser:
 def parse_source(src: str) -> Expr:
     return Parser(Lexer(src).tokenize()).parse()
 
-
-# =============================================================================
-# 5. Hindley-Milner Type System & Algorithm W
-# =============================================================================
 
 class Type:
     pass
@@ -758,7 +752,6 @@ def format_type(t: Type, canonicalize: bool = True) -> str:
 def format_scheme(s: Scheme) -> str:
     ftvs = free_type_vars_type(s.typ)
     qvars = [v for v in s.quantified if v in ftvs]
-    # Canonicalize consistently across forall binder and body
     mapping: Dict[str, str] = {}
     ordered_vars: List[str] = []
 
@@ -994,10 +987,6 @@ def infer_type(expr: Expr, env: Optional[TypeEnv] = None) -> Scheme:
     return inf.generalize(apply_subst_env(subst, base_env), apply_subst_type(subst, typ))
 
 
-# =============================================================================
-# 6. AST Constant Folding Pass
-# =============================================================================
-
 @dataclass
 class OptStats:
     constants_folded: int = 0
@@ -1134,10 +1123,6 @@ def fold_constants(expr: Expr, stats: OptStats) -> Expr:
     return expr
 
 
-# =============================================================================
-# 7. Bytecode ISA, Compiler with Upvalue Capture, and Peephole Optimizer
-# =============================================================================
-
 class OpCode(Enum):
     LOAD_CONST = auto()
     LOAD_LOCAL = auto()
@@ -1147,10 +1132,9 @@ class OpCode(Enum):
     MAKE_CLOSURE = auto()
     MAKE_LIST = auto()
     MAKE_TUPLE = auto()
-    SLIDE = auto()          # Pop res, close upvalues & drop N locals below, push res
+    SLIDE = auto()
     POP = auto()
 
-    # Arithmetic & Logic
     ADD = auto()
     SUB = auto()
     MUL = auto()
@@ -1173,7 +1157,6 @@ class OpCode(Enum):
     GT = auto()
     GE = auto()
 
-    # Control Flow
     JUMP = auto()
     JUMP_IF_FALSE = auto()
     JUMP_IF_TRUE = auto()
@@ -1192,6 +1175,7 @@ class UpvalueDesc:
 class Instruction:
     op: OpCode
     arg: Any = None
+    line: int = 0
 
 
 @dataclass
@@ -1247,9 +1231,9 @@ class _FnCompiler:
         self.constants.append(val)
         return len(self.constants) - 1
 
-    def emit(self, op: OpCode, arg: Any = None) -> int:
+    def emit(self, op: OpCode, arg: Any = None, line: int = 0) -> int:
         idx = len(self.instructions)
-        self.instructions.append(Instruction(op, arg))
+        self.instructions.append(Instruction(op, arg, line))
         return idx
 
     def resolve_local(self, name: str) -> Optional[int]:
@@ -1284,14 +1268,11 @@ def _peephole_optimize(code: CodeObject, stats: OptStats) -> None:
     changed = True
     while changed:
         changed = False
-        # Compute jump targets so we don't merge across label boundaries
         jump_ops = {OpCode.JUMP, OpCode.JUMP_IF_FALSE, OpCode.JUMP_IF_TRUE}
         targets: Set[int] = {inst.arg for inst in ins if inst.op in jump_ops}
 
-        # Pass 1: Local rewrites that preserve instruction count (no remapping needed)
         for i in range(len(ins)):
             inst = ins[i]
-            # Thread jumps to jumps and jumps to RETURN
             if inst.op in jump_ops and isinstance(inst.arg, int) and 0 <= inst.arg < len(ins):
                 dest = ins[inst.arg]
                 if dest.op == OpCode.JUMP and dest.arg != inst.arg:
@@ -1299,7 +1280,6 @@ def _peephole_optimize(code: CodeObject, stats: OptStats) -> None:
                     stats.peephole_rewrites += 1
                     changed = True
 
-            # Tail-call optimization: CALL followed directly by RETURN or JUMP->RETURN
             if inst.op == OpCode.CALL and i + 1 < len(ins):
                 nxt = ins[i + 1]
                 is_tail = nxt.op == OpCode.RETURN
@@ -1312,7 +1292,6 @@ def _peephole_optimize(code: CodeObject, stats: OptStats) -> None:
                     stats.peephole_rewrites += 1
                     changed = True
 
-        # Pass 2: Removing / fusing instructions with jump target remapping
         new_ins: List[Instruction] = []
         old_to_new: Dict[int, int] = {}
         i = 0
@@ -1323,14 +1302,12 @@ def _peephole_optimize(code: CodeObject, stats: OptStats) -> None:
             old_to_new[i] = len(new_ins)
             inst = ins[i]
 
-            # Jump to the very next instruction -> eliminate
             if inst.op == OpCode.JUMP and inst.arg == i + 1:
                 stats.peephole_rewrites += 1
                 removed_any = True
                 i += 1
                 continue
 
-            # Double negation / double NOT (if second is not a jump target)
             if i + 1 < n and (i + 1) not in targets:
                 nxt = ins[i + 1]
                 if (inst.op == OpCode.NOT and nxt.op == OpCode.NOT) or (
@@ -1344,10 +1321,9 @@ def _peephole_optimize(code: CodeObject, stats: OptStats) -> None:
                     i += 2
                     continue
 
-                # NOT followed by JUMP_IF_FALSE -> JUMP_IF_TRUE (and vice versa)
                 if inst.op == OpCode.NOT and nxt.op == OpCode.JUMP_IF_FALSE:
                     old_to_new[i + 1] = len(new_ins)
-                    new_ins.append(Instruction(OpCode.JUMP_IF_TRUE, nxt.arg))
+                    new_ins.append(Instruction(OpCode.JUMP_IF_TRUE, nxt.arg, nxt.line or inst.line))
                     stats.peephole_rewrites += 1
                     removed_any = True
                     i += 2
@@ -1355,13 +1331,12 @@ def _peephole_optimize(code: CodeObject, stats: OptStats) -> None:
 
                 if inst.op == OpCode.NOT and nxt.op == OpCode.JUMP_IF_TRUE:
                     old_to_new[i + 1] = len(new_ins)
-                    new_ins.append(Instruction(OpCode.JUMP_IF_FALSE, nxt.arg))
+                    new_ins.append(Instruction(OpCode.JUMP_IF_FALSE, nxt.arg, nxt.line or inst.line))
                     stats.peephole_rewrites += 1
                     removed_any = True
                     i += 2
                     continue
 
-                # LOAD_CONST k; POP -> eliminate
                 if inst.op == OpCode.LOAD_CONST and nxt.op == OpCode.POP:
                     old_to_new[i + 1] = len(new_ins)
                     stats.peephole_rewrites += 1
@@ -1369,10 +1344,9 @@ def _peephole_optimize(code: CodeObject, stats: OptStats) -> None:
                     i += 2
                     continue
 
-                # Fuse consecutive SLIDE a; SLIDE b -> SLIDE (a + b)
                 if inst.op == OpCode.SLIDE and nxt.op == OpCode.SLIDE:
                     old_to_new[i + 1] = len(new_ins)
-                    new_ins.append(Instruction(OpCode.SLIDE, inst.arg + nxt.arg))
+                    new_ins.append(Instruction(OpCode.SLIDE, inst.arg + nxt.arg, inst.line or nxt.line))
                     stats.peephole_rewrites += 1
                     removed_any = True
                     i += 2
@@ -1391,7 +1365,6 @@ def _peephole_optimize(code: CodeObject, stats: OptStats) -> None:
             code.instructions = ins
             changed = True
 
-    # Recursively optimize nested closure CodeObjects
     for c in code.constants:
         if isinstance(c, CodeObject):
             _peephole_optimize(c, stats)
@@ -1408,79 +1381,86 @@ class Compiler:
             expr = fold_constants(expr, self.stats)
         root = _FnCompiler("<main>")
         self._compile_expr(root, expr, tail_pos=True)
-        root.emit(OpCode.RETURN)
+        root.emit(OpCode.RETURN, line=expr.span.line)
         code = CodeObject(root.name, root.instructions, root.constants, root.upvalues)
         if self.optimize:
             _peephole_optimize(code, self.stats)
         return code
 
-    def _compile_expr(self, fn: _FnCompiler, expr: Expr, tail_pos: bool = False) -> None:
+    def _compile_expr(
+        self,
+        fn: _FnCompiler,
+        expr: Expr,
+        tail_pos: bool = False,
+        name_hint: Optional[str] = None,
+    ) -> None:
+        line = expr.span.line
+
         if isinstance(expr, (IntLit, FloatLit, BoolLit, StrLit)):
             idx = fn.add_const(expr.value)
-            fn.emit(OpCode.LOAD_CONST, idx)
+            fn.emit(OpCode.LOAD_CONST, idx, line)
             return
 
         if isinstance(expr, Var):
             local_idx = fn.resolve_local(expr.name)
             if local_idx is not None:
-                fn.emit(OpCode.LOAD_LOCAL, local_idx)
+                fn.emit(OpCode.LOAD_LOCAL, local_idx, line)
                 return
             upval_idx = fn.resolve_upvalue(expr.name)
             if upval_idx is not None:
-                fn.emit(OpCode.LOAD_UPVALUE, upval_idx)
+                fn.emit(OpCode.LOAD_UPVALUE, upval_idx, line)
                 return
-            fn.emit(OpCode.LOAD_GLOBAL, expr.name)
+            fn.emit(OpCode.LOAD_GLOBAL, expr.name, line)
             return
 
         if isinstance(expr, ListLit):
             for el in expr.elements:
                 self._compile_expr(fn, el)
-            fn.emit(OpCode.MAKE_LIST, len(expr.elements))
+            fn.emit(OpCode.MAKE_LIST, len(expr.elements), line)
             return
 
         if isinstance(expr, TupleLit):
             for el in expr.elements:
                 self._compile_expr(fn, el)
-            fn.emit(OpCode.MAKE_TUPLE, len(expr.elements))
+            fn.emit(OpCode.MAKE_TUPLE, len(expr.elements), line)
             return
 
         if isinstance(expr, UnaryOp):
             self._compile_expr(fn, expr.operand)
             op_map = {"-": OpCode.NEG, "-.": OpCode.FNEG, "not": OpCode.NOT}
-            fn.emit(op_map[expr.op])
+            fn.emit(op_map[expr.op], line=line)
             return
 
         if isinstance(expr, BinOp):
-            # Short-circuiting && and ||
             if expr.op == "&&":
                 self._compile_expr(fn, expr.left)
-                j_false = fn.emit(OpCode.JUMP_IF_FALSE, -1)
+                j_false = fn.emit(OpCode.JUMP_IF_FALSE, -1, line)
                 self._compile_expr(fn, expr.right)
-                j_end = fn.emit(OpCode.JUMP, -1)
+                j_end = fn.emit(OpCode.JUMP, -1, line)
                 fn.instructions[j_false].arg = len(fn.instructions)
-                fn.emit(OpCode.LOAD_CONST, fn.add_const(False))
+                fn.emit(OpCode.LOAD_CONST, fn.add_const(False), line)
                 fn.instructions[j_end].arg = len(fn.instructions)
                 return
             if expr.op == "||":
                 self._compile_expr(fn, expr.left)
-                j_true = fn.emit(OpCode.JUMP_IF_TRUE, -1)
+                j_true = fn.emit(OpCode.JUMP_IF_TRUE, -1, line)
                 self._compile_expr(fn, expr.right)
-                j_end = fn.emit(OpCode.JUMP, -1)
+                j_end = fn.emit(OpCode.JUMP, -1, line)
                 fn.instructions[j_true].arg = len(fn.instructions)
-                fn.emit(OpCode.LOAD_CONST, fn.add_const(True))
+                fn.emit(OpCode.LOAD_CONST, fn.add_const(True), line)
                 fn.instructions[j_end].arg = len(fn.instructions)
                 return
 
             self._compile_expr(fn, expr.left)
             self._compile_expr(fn, expr.right)
-            fn.emit(BINOP_OPCODE[expr.op])
+            fn.emit(BINOP_OPCODE[expr.op], line=line)
             return
 
         if isinstance(expr, IfExpr):
             self._compile_expr(fn, expr.cond)
-            j_else = fn.emit(OpCode.JUMP_IF_FALSE, -1)
+            j_else = fn.emit(OpCode.JUMP_IF_FALSE, -1, line)
             self._compile_expr(fn, expr.then_branch, tail_pos=tail_pos)
-            j_end = fn.emit(OpCode.JUMP, -1)
+            j_end = fn.emit(OpCode.JUMP, -1, line)
             fn.instructions[j_else].arg = len(fn.instructions)
             self._compile_expr(fn, expr.else_branch, tail_pos=tail_pos)
             fn.instructions[j_end].arg = len(fn.instructions)
@@ -1488,42 +1468,44 @@ class Compiler:
 
         if isinstance(expr, FunExpr):
             self._fn_counter += 1
-            child = _FnCompiler(f"<fun#{self._fn_counter}:{expr.param}>", parent=fn, param=expr.param)
-            self._compile_expr(child, expr.body, tail_pos=True)
-            child.emit(OpCode.RETURN)
+            child_name = name_hint if name_hint else f"<fun#{self._fn_counter}:{expr.param}>"
+            child = _FnCompiler(child_name, parent=fn, param=expr.param)
+            nested_hint = f"{name_hint}/{expr.body.param}" if (name_hint and isinstance(expr.body, FunExpr)) else None
+            self._compile_expr(child, expr.body, tail_pos=True, name_hint=nested_hint)
+            child.emit(OpCode.RETURN, line=expr.body.span.line)
             child_code = CodeObject(child.name, child.instructions, child.constants, child.upvalues)
             idx = fn.add_const(child_code)
-            fn.emit(OpCode.MAKE_CLOSURE, idx)
+            fn.emit(OpCode.MAKE_CLOSURE, idx, line)
             return
 
         if isinstance(expr, AppExpr):
             self._compile_expr(fn, expr.func)
             self._compile_expr(fn, expr.arg)
             if tail_pos and self.optimize:
-                fn.emit(OpCode.TAIL_CALL)
+                fn.emit(OpCode.TAIL_CALL, line=line)
                 self.stats.tail_calls_optimized += 1
             else:
-                fn.emit(OpCode.CALL)
+                fn.emit(OpCode.CALL, line=line)
             return
 
         if isinstance(expr, LetExpr):
-            self._compile_expr(fn, expr.value)
+            self._compile_expr(fn, expr.value, name_hint=expr.name)
             fn.locals.append(expr.name)
             self._compile_expr(fn, expr.body, tail_pos=tail_pos)
             fn.locals.pop()
-            fn.emit(OpCode.SLIDE, 1)
+            fn.emit(OpCode.SLIDE, 1, line)
             return
 
         if isinstance(expr, LetRecExpr):
             # Reserve local slot before compiling RHS so recursive closure can capture it
-            fn.emit(OpCode.LOAD_CONST, fn.add_const(None))
+            fn.emit(OpCode.LOAD_CONST, fn.add_const(None), line)
             slot = len(fn.locals)
             fn.locals.append(expr.name)
-            self._compile_expr(fn, expr.value)
-            fn.emit(OpCode.STORE_LOCAL, slot)
+            self._compile_expr(fn, expr.value, name_hint=expr.name)
+            fn.emit(OpCode.STORE_LOCAL, slot, line)
             self._compile_expr(fn, expr.body, tail_pos=tail_pos)
             fn.locals.pop()
-            fn.emit(OpCode.SLIDE, 1)
+            fn.emit(OpCode.SLIDE, 1, line)
             return
 
         raise CompileError(f"Unsupported AST node in compiler: {type(expr).__name__}")
@@ -1537,9 +1519,51 @@ def count_instructions(code: CodeObject) -> int:
     return total
 
 
-# =============================================================================
-# 8. Managed Heap Objects & Tracing Mark-and-Sweep Garbage Collector
-# =============================================================================
+def disassemble(code: CodeObject, recursive: bool = True) -> str:
+    """Format a CodeObject (and optionally nested closures) as human-readable bytecode."""
+    sections: List[str] = []
+
+    def _fmt_const(val: Any) -> str:
+        if isinstance(val, CodeObject):
+            return f"<code {val.name}>"
+        return repr(val)
+
+    def _emit_code(co: CodeObject) -> None:
+        upval_str = ", ".join(
+            f"{'local' if uv.is_local else 'upval'}[{uv.index}]" for uv in co.upvalues
+        )
+        header = (
+            f"[code {co.name}] instructions={len(co.instructions)} "
+            f"constants={len(co.constants)} upvalues=[{upval_str}]"
+        )
+        lines = [header]
+        jump_ops = {OpCode.JUMP, OpCode.JUMP_IF_FALSE, OpCode.JUMP_IF_TRUE}
+
+        for offset, inst in enumerate(co.instructions):
+            line_tag = f"L{inst.line:<3d}" if inst.line > 0 else "L?  "
+            op_name = inst.op.name
+            if inst.arg is None:
+                lines.append(f"  {offset:04d}  {line_tag}  {op_name}")
+            else:
+                note = ""
+                if inst.op in (OpCode.LOAD_CONST, OpCode.MAKE_CLOSURE) and isinstance(inst.arg, int):
+                    note = f"  ; {_fmt_const(co.constants[inst.arg])}"
+                elif inst.op in jump_ops and isinstance(inst.arg, int):
+                    note = f"  ; -> {inst.arg:04d}"
+                elif inst.op == OpCode.LOAD_UPVALUE and isinstance(inst.arg, int) and inst.arg < len(co.upvalues):
+                    uv = co.upvalues[inst.arg]
+                    note = f"  ; {'local' if uv.is_local else 'upval'}[{uv.index}]"
+                lines.append(f"  {offset:04d}  {line_tag}  {op_name:<15s} {inst.arg!r}{note}")
+
+        sections.append("\n".join(lines))
+        if recursive:
+            for c in co.constants:
+                if isinstance(c, CodeObject):
+                    _emit_code(c)
+
+    _emit_code(code)
+    return "\n\n".join(sections)
+
 
 class HeapObj:
     __slots__ = ("marked", "obj_id")
@@ -1688,7 +1712,6 @@ class ManagedHeap:
         return obj
 
     def collect(self, roots: List[Any]) -> int:
-        # Iterative Mark Phase (worklist avoids Python recursion limit on deep structures)
         worklist: List[HeapObj] = []
 
         def mark(val: Any) -> None:
@@ -1703,7 +1726,6 @@ class ManagedHeap:
             obj = worklist.pop()
             obj.trace(mark)
 
-        # Sweep Phase
         survivors: List[HeapObj] = []
         collected = 0
         for obj in self.objects:
@@ -1720,10 +1742,6 @@ class ManagedHeap:
         self.gc_threshold = max(self.initial_threshold, len(survivors) * 2)
         return collected
 
-
-# =============================================================================
-# 9. Stack-Based Bytecode Virtual Machine
-# =============================================================================
 
 @dataclass
 class CallFrame:
@@ -1752,6 +1770,24 @@ class VM:
 
     def _alloc(self, obj: HeapObj) -> Any:
         return self.heap.alloc(obj, self._roots)
+
+    def _capture_traceback(self, native_name: Optional[str] = None) -> List[StackFrameInfo]:
+        trace: List[StackFrameInfo] = []
+        last_line = 0
+        for frame in self.frames:
+            ins = frame.closure.code.instructions
+            fault_ip = max(0, min(frame.ip - 1, len(ins) - 1)) if ins else 0
+            inst = ins[fault_ip] if ins else None
+            line = inst.line if inst is not None else 0
+            op_name = inst.op.name if inst is not None else "UNKNOWN"
+            last_line = line
+            trace.append(StackFrameInfo(frame.closure.code.name, line, fault_ip, op_name))
+        if native_name is not None:
+            trace.append(StackFrameInfo(f"<native {native_name}>", last_line, 0, "NATIVE"))
+        return trace
+
+    def _runtime_error(self, msg: str, native_name: Optional[str] = None) -> VMRuntimeError:
+        return VMRuntimeError(msg, self._capture_traceback(native_name=native_name))
 
     def _init_builtins(self) -> None:
         def b_head(arg: Any, vm: VM) -> Any:
@@ -1866,7 +1902,7 @@ class VM:
             elif op == OpCode.LOAD_GLOBAL:
                 name = inst.arg
                 if name not in self.globals:
-                    raise VMRuntimeError(f"Undefined global '{name}'")
+                    raise self._runtime_error(f"Undefined global '{name}'")
                 self.stack.append(self.globals[name])
 
             elif op == OpCode.MAKE_CLOSURE:
@@ -1923,21 +1959,21 @@ class VM:
                 b = self.stack.pop()
                 a = self.stack.pop()
                 if b == 0:
-                    raise VMRuntimeError("Integer division by zero")
+                    raise self._runtime_error("Integer division by zero")
                 self.stack.append(int(a / b))
 
             elif op == OpCode.FDIV:
                 b = self.stack.pop()
                 a = self.stack.pop()
                 if b == 0.0:
-                    raise VMRuntimeError("Float division by zero")
+                    raise self._runtime_error("Float division by zero")
                 self.stack.append(a / b)
 
             elif op == OpCode.MOD:
                 b = self.stack.pop()
                 a = self.stack.pop()
                 if b == 0:
-                    raise VMRuntimeError("Modulo by zero")
+                    raise self._runtime_error("Modulo by zero")
                 self.stack.append(a % b)
 
             elif op == OpCode.CONCAT:
@@ -2006,20 +2042,31 @@ class VM:
                 arg = self.stack.pop()
                 callee = self.stack.pop()
                 if isinstance(callee, ObjNative):
-                    self.stack.append(callee.fn(arg, self))
+                    try:
+                        res = callee.fn(arg, self)
+                    except VMRuntimeError as err:
+                        if err.traceback:
+                            raise
+                        raise self._runtime_error(err.error_message, native_name=callee.name) from None
+                    self.stack.append(res)
                 elif isinstance(callee, ObjClosure):
                     base = len(self.stack)
                     self.stack.append(arg)
                     self.frames.append(CallFrame(callee, 0, base))
                 else:
-                    raise VMRuntimeError(f"Attempted to call non-function: {callee!r}")
+                    raise self._runtime_error(f"Attempted to call non-function: {callee!r}")
 
             elif op == OpCode.TAIL_CALL:
                 arg = self.stack.pop()
                 callee = self.stack.pop()
                 self._close_upvalues(frame.base)
                 if isinstance(callee, ObjNative):
-                    res = callee.fn(arg, self)
+                    try:
+                        res = callee.fn(arg, self)
+                    except VMRuntimeError as err:
+                        if err.traceback:
+                            raise
+                        raise self._runtime_error(err.error_message, native_name=callee.name) from None
                     del self.stack[frame.base:]
                     self.frames.pop()
                     if not self.frames:
@@ -2031,7 +2078,7 @@ class VM:
                     frame.closure = callee
                     frame.ip = 0
                 else:
-                    raise VMRuntimeError(f"Attempted to tail-call non-function: {callee!r}")
+                    raise self._runtime_error(f"Attempted to tail-call non-function: {callee!r}")
 
             elif op == OpCode.RETURN:
                 result = self.stack.pop()
@@ -2043,7 +2090,7 @@ class VM:
                 self.stack.append(result)
 
             else:
-                raise VMRuntimeError(f"Unknown opcode: {op}")
+                raise self._runtime_error(f"Unknown opcode: {op}")
 
         return None
 
@@ -2072,10 +2119,6 @@ def eval_program(src: str, optimize: bool = True, gc_threshold: int = 256) -> Tu
     return scheme, result, compiler.stats, vm.heap.stats
 
 
-# =============================================================================
-# 10. Built-in Verification Suite
-# =============================================================================
-
 STD_PRELUDE = """
 let id x = x in
 let compose f g x = f (g x) in
@@ -2101,9 +2144,6 @@ def run_verification_suite() -> None:
     print("Hindley-Milner Compiler, Algorithm W, & Tracing-GC Bytecode VM Suite")
     print("=" * 72)
 
-    # ------------------------------------------------------------------
-    # 1. Hindley-Milner Type Inference & Let-Polymorphism
-    # ------------------------------------------------------------------
     print("\n[1] Hindley-Milner Type Inference (Algorithm W) & Let-Polymorphism")
     hm_cases = [
         ("id", "fun x -> x", "forall a. a -> a"),
@@ -2130,7 +2170,6 @@ def run_verification_suite() -> None:
         assert actual == expected_sig, f"{label}: expected {expected_sig}, got {actual}"
         print(f"  PASS  {label:8s} :: {actual}")
 
-    # Let-polymorphism at runtime: id, compose, map, filter, fold used at distinct types
     poly_src = STD_PRELUDE + """
     let nums = [1, 2, 3, 4, 5, 6] in
     let doubled_evens = map (fun x -> x * 2) (filter (fun x -> x % 2 == 0) nums) in
@@ -2146,9 +2185,6 @@ def run_verification_suite() -> None:
     print(f"  PASS  let-polymorphism runtime -> {py_res}")
     print(f"        inferred type: {format_scheme(scheme)}")
 
-    # ------------------------------------------------------------------
-    # 2. Recursive Quicksort & Fibonacci
-    # ------------------------------------------------------------------
     print("\n[2] Recursive Quicksort & Fibonacci")
     qsort_src = STD_PRELUDE + """
     let rec qsort xs =
@@ -2181,9 +2217,6 @@ def run_verification_suite() -> None:
     assert to_python(res) == (610, 9227465)
     print(f"  PASS  fib(15)=610, tail-recursive fib(35)=9227465 (TCO sites: {opt_stats.tail_calls_optimized})")
 
-    # ------------------------------------------------------------------
-    # 3. Nested Closures, Escaping Upvalues, & Currying
-    # ------------------------------------------------------------------
     print("\n[3] Nested Closures, Escaping Upvalues, & Currying")
     closure_src = """
     let make_affine a =
@@ -2201,13 +2234,9 @@ def run_verification_suite() -> None:
     (f1 4, f2 4, apply_twice add7 10, (make_affine 2 3 4) 10)
     """
     scheme, res, _, _ = eval_program(closure_src)
-    # f1(4) = 6*4 + 11 + 5 = 40; f2(4) = 10*4 + 1 + 2 = 43; apply_twice add7 10 = 24; (4*10+4+4)=48
     assert to_python(res) == (40, 43, 24, 48), f"Got {to_python(res)}"
     print(f"  PASS  4-level nested escaping closures & currying -> {to_python(res)}")
 
-    # ------------------------------------------------------------------
-    # 4. Constant Folding & Peephole Optimization
-    # ------------------------------------------------------------------
     print("\n[4] Constant Folding & Peephole Optimization Verification")
     opt_src = """
     let a = (2 + 3 * 4) + (100 - 50) / 2 in
@@ -2240,9 +2269,6 @@ def run_verification_suite() -> None:
         f"peephole={opt_comp.stats.peephole_rewrites}, tco={opt_comp.stats.tail_calls_optimized})"
     )
 
-    # ------------------------------------------------------------------
-    # 5. Type Error Rejection (Occurs Check & Type Mismatches)
-    # ------------------------------------------------------------------
     print("\n[5] Type Error Rejection (Occurs Check & Mismatches)")
     bad_programs = [
         ("occurs-check self-app", "fun x -> x x", "Occurs check"),
@@ -2263,9 +2289,6 @@ def run_verification_suite() -> None:
         else:
             raise AssertionError(f"Expected HMTypeError for {label}")
 
-    # ------------------------------------------------------------------
-    # 6. Tracing Mark-and-Sweep GC Stress Test
-    # ------------------------------------------------------------------
     print("\n[6] Tracing Mark-and-Sweep Garbage Collector Stress Test")
     gc_src = """
     let rec stress n acc =
@@ -2285,7 +2308,6 @@ def run_verification_suite() -> None:
     result = vm.run(code)
     expected_sum = 2500 * 2501 // 2
     assert result == expected_sum, f"Expected {expected_sum}, got {result}"
-    # Run a final collection after main finishes so only globals remain live
     vm.collect_garbage()
     st = vm.heap.stats
     assert st.collections >= 10, f"Expected many GC cycles, got {st.collections}"
@@ -2297,11 +2319,111 @@ def run_verification_suite() -> None:
         f"peak_live={st.peak_live}, final_live={st.live_objects}"
     )
 
+    print("\n[7] Bytecode Disassembler Verification")
+    dis_src = (
+        "let rec fact n =\n"
+        "  if n <= 1 then 1\n"
+        "  else n * fact (n - 1)\n"
+        "in\n"
+        "fact 5"
+    )
+    dis_ast = parse_source(dis_src)
+    infer_type(dis_ast)
+    dis_code = Compiler(optimize=True).compile(dis_ast)
+    dis_text = disassemble(dis_code)
+    assert "[code <main>]" in dis_text
+    assert "[code fact]" in dis_text
+    assert "MAKE_CLOSURE" in dis_text
+    assert "JUMP_IF_FALSE" in dis_text
+    assert "; -> " in dis_text
+    assert "L3" in dis_text
+    assert to_python(VM().run(dis_code)) == 120
+    dis_lines = dis_text.splitlines()
+    print(f"  PASS  disassembled <main> + fact ({len(dis_lines)} lines, nested closures & jump targets resolved)")
+
+    print("\n[8] Structured Runtime Stack Traces on Deep Recursive Errors")
+    div_zero_src = (
+        "let safe_div a b = a / b in\n"
+        "let rec descend n =\n"
+        "  if n == 0 then 1 + safe_div 10 0\n"
+        "  else 1 + descend (n - 1)\n"
+        "in\n"
+        "1 + descend 4"
+    )
+    try:
+        eval_program(div_zero_src)
+        raise AssertionError("Expected VMRuntimeError for division by zero")
+    except VMRuntimeError as err:
+        assert "Integer division by zero" in err.error_message
+        assert len(err.traceback) == 7, f"Expected 7 frames (<main> + 5x descend + safe_div/b), got {len(err.traceback)}"
+        frame_names = [f.func_name for f in err.traceback]
+        assert frame_names[0] == "<main>"
+        assert frame_names.count("descend") == 5
+        assert frame_names[-1].startswith("safe_div")
+        assert err.traceback[-1].line == 1
+        assert err.traceback[-1].opcode == "DIV"
+        formatted = str(err)
+        assert "Traceback (most recent call last):" in formatted
+        assert "line 1" in formatted and "line 6" in formatted
+        print(f"  PASS  division-by-zero stack trace ({len(err.traceback)} frames): {' -> '.join(frame_names)}")
+
+    empty_head_src = (
+        "let rec peel k xs =\n"
+        "  if k == 0 then 1 + head xs\n"
+        "  else 1 + peel (k - 1) (tail xs)\n"
+        "in\n"
+        "1 + peel 2 [10, 20]"
+    )
+    try:
+        eval_program(empty_head_src)
+        raise AssertionError("Expected VMRuntimeError for head on empty list")
+    except VMRuntimeError as err:
+        assert "head called on empty list" in err.error_message
+        frame_names = [f.func_name for f in err.traceback]
+        assert frame_names[0] == "<main>"
+        assert frame_names[-1] == "<native head>"
+        assert any(f.line == 2 for f in err.traceback)
+        assert len(err.traceback) >= 5
+        print(f"  PASS  empty-list head stack trace ({len(err.traceback)} frames): {' -> '.join(frame_names)}")
+
     elapsed = time.perf_counter() - t0
     print("\n" + "=" * 72)
-    print(f"ALL 6 VERIFICATION SUITES PASSED in {elapsed:.3f}s")
+    print(f"ALL 8 VERIFICATION SUITES PASSED in {elapsed:.3f}s")
     print("=" * 72)
 
 
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Hindley-Milner compiler, type inferencer (Algorithm W), bytecode disassembler, and tracing-GC VM."
+    )
+    parser.add_argument("--eval", dest="code", metavar="CODE", help="Evaluate a functional expression from the command line.")
+    parser.add_argument("--disasm", action="store_true", help="Print readable bytecode disassembly for --eval code.")
+    parser.add_argument("--type-only", action="store_true", help="Infer and print the Hindley-Milner type without executing.")
+    parser.add_argument("--no-opt", action="store_true", help="Disable constant folding and peephole bytecode optimization.")
+    args = parser.parse_args(argv)
+
+    if args.code is None:
+        run_verification_suite()
+        return 0
+
+    try:
+        ast = parse_source(args.code)
+        scheme = infer_type(ast)
+        if args.type_only:
+            print(format_scheme(scheme))
+            return 0
+        compiler = Compiler(optimize=not args.no_opt)
+        code_obj = compiler.compile(ast)
+        if args.disasm:
+            print(disassemble(code_obj))
+        result = VM().run(code_obj)
+        print(f"{_format_value(result)} :: {format_scheme(scheme)}")
+        return 0
+    except (LexError, ParseError, HMTypeError, CompileError, VMRuntimeError) as err:
+        print(str(err), file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    run_verification_suite()
+    raise SystemExit(main())
+

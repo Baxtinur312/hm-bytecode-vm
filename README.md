@@ -1,33 +1,37 @@
 # Hindley-Milner Compiler, Type Inferencer & Tracing-GC Bytecode VM
 
-A complete, zero-dependency pure-Python implementation of a statically-typed functional programming language featuring a Pratt/recursive-descent parser, Hindley-Milner type inference (Algorithm W), constant folding & peephole bytecode optimization, lexical upvalue closures, tail-call optimization, and a stack-based VM with a tracing Mark-and-Sweep garbage collector.
+A zero-dependency pure-Python implementation of a statically-typed functional programming language featuring a Pratt and recursive-descent parser, Hindley-Milner type inference (Algorithm W), constant folding and peephole bytecode optimization, a readable bytecode disassembler, lexical upvalue closures, tail-call optimization, structured runtime stack traces, and a stack-based VM with a tracing Mark-and-Sweep garbage collector.
 
 ## Architecture
 
 1. **Lexer & Pratt / Recursive-Descent Parser**
-   - Supports integers, floats, booleans, strings, lists, tuples, `let`, `let rec`, curried `fun` lambdas, `if/then/else`, short-circuiting `&&`/`||`, unary/binary arithmetic & list operators (`::`, `@`, `++`, float ops `+.`/`-.`/`*.`/`/.`), and ML-style left-associative function application juxtaposition (`f x y`).
-   - Tracks source `Span(line, col)` on every token and AST node for accurate diagnostics.
+   - Supports integers, floats, booleans, strings, lists, tuples, `let`, `let rec`, curried `fun` lambdas, `if/then/else`, short-circuiting `&&`/`||`, unary/binary arithmetic and list operators (`::`, `@`, `++`, float ops `+.`/`-.`/`*.`/`/.`), and ML-style left-associative function application (`f x y`).
+   - Tracks source `Span(line, col)` on every token and AST node for type errors and runtime tracebacks.
 
 2. **Hindley-Milner Type Inference (Algorithm W)**
    - Implements type variables (`TVar`), primitive constructors (`TCon`), type applications (`TApp` for functions `->`, lists `[a]`, tuples), and polymorphic `Scheme`s.
-   - Full unification with occurs check (rejecting infinite types like `fun x -> x x` and the untyped Y-combinator), substitution composition, and let-polymorphism generalization/instantiation (including polymorphic recursion-bound functions like `map`, `filter`, `fold`).
+   - Full unification with occurs check (rejecting infinite types like `fun x -> x x` and the untyped Y-combinator), substitution composition, and let-polymorphism generalization/instantiation.
 
-3. **Optimizer & Bytecode Compiler**
-   - **AST Constant Folding**: folds constant integer, float, boolean, and string expressions plus dead constant `if` branches.
+3. **Optimizer, Bytecode Compiler & Disassembler**
+   - **AST Constant Folding**: folds constant integer, float, boolean, and string expressions plus constant `if` branches.
    - **Lexical Upvalue Capture**: compiles nested closures with open/closed upvalue descriptors (`UpvalueDesc(is_local, index)`) and stack-frame `SLIDE` closing so escaping closures remain valid after defining frames return.
-   - **Peephole Optimizer**: threads jump-to-jump chains, eliminates redundant jumps/double negations/`LOAD_CONST; POP`, fuses `NOT; JUMP_IF_FALSE -> JUMP_IF_TRUE` and consecutive `SLIDE` ops, and rewrites tail calls (`CALL; RETURN` / `CALL; JUMP->RETURN`) to `TAIL_CALL`.
+   - **Peephole Optimizer**: threads jump chains, eliminates redundant jumps, double negations, and `LOAD_CONST; POP` pairs, fuses `NOT; JUMP_IF_FALSE` into `JUMP_IF_TRUE` and consecutive `SLIDE` ops, and rewrites tail calls (`CALL; RETURN` or `CALL; JUMP->RETURN`) into `TAIL_CALL`.
+   - **Bytecode Disassembler (`disassemble`)**: formats `CodeObject` instructions with offsets, source line numbers, opcodes, resolved constants, jump targets, upvalue bindings, and nested closures.
 
-4. **Stack-Based Bytecode VM & Tracing Mark-and-Sweep GC**
+4. **Stack-Based Bytecode VM, Stack Traces & Tracing GC**
    - Manages heap-allocated `ObjString`, `ObjList`, `ObjTuple`, `ObjUpvalue`, `ObjClosure`, and `ObjNative` objects through `ManagedHeap`.
-   - Iterative worklist Mark-and-Sweep traces all live roots (operand stack, active call-frame closures, open upvalues, global builtins), sweeps unreachable allocations, adapts the next GC threshold, and records `GCStats` telemetry (`total_allocated`, `total_collected`, `collections`, `peak_live`, `live_objects`).
+   - Iterative worklist Mark-and-Sweep traces all live roots (operand stack, active call-frame closures, open upvalues, global builtins), sweeps unreachable allocations, adapts the next GC threshold, and records `GCStats` telemetry.
+   - Captures structured `StackFrameInfo` tracebacks (function name, source line, instruction pointer, and opcode) on runtime errors such as division by zero or calling `head`/`tail` on an empty list.
 
-## Running the Verification Suite
+## Usage
 
 ```bash
 python3 hm_bytecode_vm.py
+python3 hm_bytecode_vm.py --eval "fun f g x -> f (g x)" --type-only
+python3 hm_bytecode_vm.py --eval "let rec fact n = if n <= 1 then 1 else n * fact (n - 1) in fact 6" --disasm
 ```
 
-### Verified Output
+## Verification Output
 
 ```text
 ========================================================================
@@ -66,7 +70,14 @@ Hindley-Milner Compiler, Algorithm W, & Tracing-GC Bytecode VM Suite
 [6] Tracing Mark-and-Sweep Garbage Collector Stress Test
   PASS  stress(2500) = 3126250 | allocated=22515, collected=22505, cycles=209, peak_live=128, final_live=10
 
+[7] Bytecode Disassembler Verification
+  PASS  disassembled <main> + fact (25 lines, nested closures & jump targets resolved)
+
+[8] Structured Runtime Stack Traces on Deep Recursive Errors
+  PASS  division-by-zero stack trace (7 frames): <main> -> descend -> descend -> descend -> descend -> descend -> safe_div/b
+  PASS  empty-list head stack trace (5 frames): <main> -> peel/xs -> peel/xs -> peel/xs -> <native head>
+
 ========================================================================
-ALL 6 VERIFICATION SUITES PASSED in 0.170s
+ALL 8 VERIFICATION SUITES PASSED in 0.171s
 ========================================================================
 ```
